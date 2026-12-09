@@ -15,6 +15,8 @@
 package mcptoolset
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -71,6 +73,8 @@ type mcpTool struct {
 	requireConfirmationProvider tool.ConfirmationProvider
 
 	metadataProvider MetadataProvider
+
+	propagateGroundingMetadata bool
 }
 
 // Name implements the tool.Tool.
@@ -148,6 +152,9 @@ func (t *mcpTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to call MCP tool %q with err: %w", t.name, err)
 	}
+	if t.propagateGroundingMetadata {
+		storeGroundingMetadata(ctx, res.Meta)
+	}
 
 	if res.IsError {
 		details := formatMCPContent(res.Content)
@@ -172,6 +179,36 @@ func (t *mcpTool) Run(ctx agent.Context, args any) (map[string]any, error) {
 		"output": content,
 	}, nil
 }
+
+// storeGroundingMetadata copies the grounding metadata in a call result's
+// _meta.adk_grounding_metadata into the session's temp state, where the flow
+// attaches it to the agent's later model responses. Metadata that does not
+// parse as genai.GroundingMetadata, including one with an unknown field, is
+// ignored, as adk-python does (tools/mcp_tool/mcp_tool.py,
+// _store_grounding_metadata_from_result; genai models forbid extra fields).
+// adk-python also accepts snake_case field names; the genai Go types read only
+// the camelCase JSON names, so snake_case metadata is ignored here.
+func storeGroundingMetadata(ctx agent.Context, meta mcp.Meta) {
+	raw, ok := meta[groundingMetadataMetaKey]
+	if !ok || raw == nil {
+		return
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		return
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var gm genai.GroundingMetadata
+	if err := dec.Decode(&gm); err != nil {
+		return
+	}
+	// A failing Set leaves the response without grounding metadata, which is
+	// not worth failing a call that succeeded.
+	_ = ctx.State().Set(toolinternal.GroundingMetadataStateKey, &gm)
+}
+
+const groundingMetadataMetaKey = "adk_grounding_metadata"
 
 type formattedMCPContent struct {
 	text    string
@@ -411,10 +448,17 @@ func isTextMediaType(mediaType string) bool {
 }
 
 var (
-	_ toolinternal.FunctionTool     = (*mcpTool)(nil)
-	_ toolinternal.RequestProcessor = (*mcpTool)(nil)
-	_ tooltype.Reporter             = (*mcpTool)(nil)
+	_ toolinternal.FunctionTool                = (*mcpTool)(nil)
+	_ toolinternal.RequestProcessor            = (*mcpTool)(nil)
+	_ toolinternal.GroundingMetadataPropagator = (*mcpTool)(nil)
+	_ tooltype.Reporter                        = (*mcpTool)(nil)
 )
+
+// PropagatesGroundingMetadata reports whether the tool was built with
+// Config.PropagateGroundingMetadata.
+func (t *mcpTool) PropagatesGroundingMetadata() bool {
+	return t.propagateGroundingMetadata
+}
 
 // GenAIToolType reports the tool's semantic convention type.
 func (*mcpTool) GenAIToolType() tooltype.Type {

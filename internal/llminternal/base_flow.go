@@ -1228,7 +1228,7 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 
 			if callbackResp != nil {
 				resp := &responseWithEventID{
-					LLMResponse: inheritModelFields(resp.LLMResponse, callbackResp),
+					LLMResponse: f.withGroundingMetadata(ctx, inheritModelFields(resp.LLMResponse, callbackResp)),
 					eventID:     resp.eventID,
 				}
 				if !yield(resp, nil) {
@@ -1243,11 +1243,68 @@ func (f *Flow) callLLM(ctx agent.InvocationContext, req *model.LLMRequest, state
 				return
 			}
 
+			resp.LLMResponse = f.withGroundingMetadata(ctx, resp.LLMResponse)
 			if !yield(resp, nil) {
 				return
 			}
 		}
 	}
+}
+
+// withGroundingMetadata returns resp carrying the grounding metadata a tool
+// stored under toolinternal.GroundingMetadataStateKey earlier in the
+// invocation, when the agent has a tool that propagates grounding metadata.
+// Otherwise, or when nothing is stored, resp is returned as is. resp itself is
+// not modified. adk-python does the same after the after-model callbacks
+// (flows/llm_flows/core/_finalizer.py, _maybe_add_grounding_metadata).
+func (f *Flow) withGroundingMetadata(ctx agent.InvocationContext, resp *model.LLMResponse) *model.LLMResponse {
+	if resp == nil || !slices.ContainsFunc(f.Tools, propagatesGroundingMetadata) {
+		return resp
+	}
+	sess := ctx.Session()
+	if sess == nil || sess.State() == nil {
+		return resp
+	}
+	stored, err := sess.State().Get(toolinternal.GroundingMetadataStateKey)
+	if err != nil {
+		return resp
+	}
+	gm := groundingMetadataOf(stored)
+	if gm == nil {
+		return resp
+	}
+	withMetadata := *resp
+	withMetadata.GroundingMetadata = gm
+	return &withMetadata
+}
+
+func propagatesGroundingMetadata(t tool.Tool) bool {
+	p, ok := t.(toolinternal.GroundingMetadataPropagator)
+	return ok && p.PropagatesGroundingMetadata()
+}
+
+// groundingMetadataOf returns the grounding metadata stored in session state,
+// or nil when there is none. A session service that round-trips state through
+// JSON hands back a map rather than the *genai.GroundingMetadata the tool
+// stored.
+func groundingMetadataOf(v any) *genai.GroundingMetadata {
+	switch v := v.(type) {
+	case nil:
+		return nil
+	case *genai.GroundingMetadata:
+		return v
+	case genai.GroundingMetadata:
+		return &v
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil
+	}
+	var gm genai.GroundingMetadata
+	if err := json.Unmarshal(b, &gm); err != nil {
+		return nil
+	}
+	return &gm
 }
 
 // inheritModelFields carries fields that describe the model call, rather than

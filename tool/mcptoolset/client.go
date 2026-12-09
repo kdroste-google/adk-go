@@ -59,6 +59,9 @@ type connectionRefresher struct {
 	// identityOnlyConnect connects sessions on identityOnlyContext(ctx)
 	// rather than ctx.
 	identityOnlyConnect bool
+	// connectTimeout, when positive, bounds each session's bring-up (see
+	// Config.ConnectTimeout).
+	connectTimeout time.Duration
 
 	closeOnce sync.Once
 	closeErr  error
@@ -272,7 +275,11 @@ func withRetry[T any](ctx context.Context, c *connectionRefresher, fn func(*mcp.
 		session, refreshErr := c.refreshConnection(ctx)
 		if refreshErr != nil {
 			// refreshErr is formatted, not wrapped, so the exit above cannot
-			// reach into it.
+			// reach into it. A reconnection that timed out is still reported
+			// as errConnectTimeout, which Tools treats as no tools.
+			if errors.Is(refreshErr, errConnectTimeout) {
+				return zero, false, fmt.Errorf("%w: %w (reconnection also failed: %v)", errConnectTimeout, err, stripStatusURL(redactRedirectTarget(refreshErr)))
+			}
 			return zero, false, fmt.Errorf("%w (reconnection also failed: %v)", err, stripStatusURL(redactRedirectTarget(refreshErr)))
 		}
 		result, err = fn(session)
@@ -375,15 +382,32 @@ func (c *connectionRefresher) connect(ctx context.Context) (*mcp.ClientSession, 
 	// MCP sessions outlive the invocation that opens them. The lifetime is
 	// carried as a value because the SDK detaches connection cancellation.
 	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	session, err := c.client.Connect(context.WithValue(ctx, elicitationSessionKey{}, lifetime), c.transport, nil)
+	connectCtx := ctx
+	if c.connectTimeout > 0 {
+		// Only bring-up is bounded. Some transports, such as SSE, keep the
+		// connect context for the life of the connection, so the context is
+		// canceled when the timer fires and never once Connect has returned.
+		var cancelConnect context.CancelCauseFunc
+		connectCtx, cancelConnect = context.WithCancelCause(ctx)
+		timer := time.AfterFunc(c.connectTimeout, func() { cancelConnect(errConnectTimeout) })
+		defer timer.Stop()
+	}
+	session, err := c.client.Connect(context.WithValue(connectCtx, elicitationSessionKey{}, lifetime), c.transport, nil)
 	if err != nil {
 		cancel()
+		if context.Cause(connectCtx) == errConnectTimeout {
+			return nil, fmt.Errorf("%w after %v: %w", errConnectTimeout, c.connectTimeout, err)
+		}
 		return nil, err
 	}
 	c.cancelSession = cancel
 	c.sessionLifetime = lifetime
 	return session, nil
 }
+
+// errConnectTimeout reports a session whose bring-up did not finish within
+// Config.ConnectTimeout.
+var errConnectTimeout = errors.New("MCP session was not ready within the connect timeout")
 
 type elicitationSessionKey struct{}
 
@@ -400,6 +424,11 @@ func (c *connectionRefresher) disconnected() bool {
 }
 
 var _ MCPClient = (*connectionRefresher)(nil)
+
+// sessionKey implements sessionClient: every call shares the one session.
+func (*connectionRefresher) sessionKey(context.Context) (string, error) {
+	return "", nil
+}
 
 // Bounds on the sessions a credentialSessions keeps. Variables so tests can
 // shrink them.
@@ -427,9 +456,10 @@ var (
 // A session is closed once it has been idle for sessionIdleTimeout, or when
 // the pool is full and it is the least recently used idle one.
 type credentialSessions struct {
-	client    *mcp.Client
-	transport mcp.Transport
-	provider  auth.CredentialProvider
+	client         *mcp.Client
+	transport      mcp.Transport
+	provider       auth.CredentialProvider
+	connectTimeout time.Duration
 
 	mu       sync.Mutex
 	closed   bool
@@ -451,12 +481,13 @@ type pooledSession struct {
 	lastUsed time.Time
 }
 
-func newCredentialSessions(client *mcp.Client, transport mcp.Transport, provider auth.CredentialProvider) *credentialSessions {
+func newCredentialSessions(client *mcp.Client, transport mcp.Transport, provider auth.CredentialProvider, connectTimeout time.Duration) *credentialSessions {
 	return &credentialSessions{
-		client:    orDefaultClient(client),
-		transport: transport,
-		provider:  provider,
-		sessions:  make(map[string]*pooledSession),
+		client:         orDefaultClient(client),
+		transport:      transport,
+		provider:       provider,
+		connectTimeout: connectTimeout,
+		sessions:       make(map[string]*pooledSession),
 	}
 }
 
@@ -517,6 +548,7 @@ func (p *credentialSessions) acquire(ctx context.Context) (*pooledSession, error
 		p.makeRoomLocked()
 		conn := newConnectionRefresher(p.client, p.transport)
 		conn.identityOnlyConnect = true
+		conn.connectTimeout = p.connectTimeout
 		s = &pooledSession{key: key, conn: conn}
 		p.sessions[key] = s
 	}

@@ -49,6 +49,21 @@ type ResponseDeferrer interface {
 	DefersResponse() bool
 }
 
+// GroundingMetadataStateKey is the session state key under which a tool
+// stores grounding metadata (a *genai.GroundingMetadata) for the flow to
+// attach to the agent's later model responses in the invocation. It matches
+// adk-python's "temp:_adk_grounding_metadata".
+const GroundingMetadataStateKey = "temp:_adk_grounding_metadata"
+
+// GroundingMetadataPropagator is implemented by tools that may store grounding
+// metadata under GroundingMetadataStateKey. The flow attaches the stored
+// metadata only when the agent has a tool whose PropagatesGroundingMetadata
+// returns true, as adk-python does (flows/llm_flows/core/_finalizer.py,
+// handle_after_model_callback).
+type GroundingMetadataPropagator interface {
+	PropagatesGroundingMetadata() bool
+}
+
 // SkipSummarizationResultDisplayer is implemented by tools whose result
 // should still be shown to the user as text when SkipSummarization causes
 // the agent loop to end on their function response event.

@@ -81,7 +81,7 @@ func newTestCredentialSessions(t *testing.T) *credentialSessions {
 	transport := connectFunc(func(context.Context) (mcp.Connection, error) {
 		return nil, errors.New("not used")
 	})
-	p := newCredentialSessions(nil, transport, provider)
+	p := newCredentialSessions(nil, transport, provider, 0)
 	t.Cleanup(func() { _ = p.Close() })
 	return p
 }
@@ -314,7 +314,7 @@ func TestSessionRetirementCancelsElicitation(t *testing.T) {
 			provider := auth.ProviderFunc(func(ctx context.Context) (auth.Credential, error) {
 				return auth.BearerCredential{Token: ctx.Value(testUserKey{}).(string)}, nil
 			})
-			pool := newCredentialSessions(client, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, provider)
+			pool := newCredentialSessions(client, &mcp.StreamableClientTransport{Endpoint: httpServer.URL}, provider, 0)
 			t.Cleanup(func() {
 				close(release)
 				stop()

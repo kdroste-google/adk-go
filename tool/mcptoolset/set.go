@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -91,6 +92,12 @@ type MetadataProvider func(ctx agent.Context) (map[string]any, error)
 //	}
 //	_ = a // Use a with a runner before returning, while mcpTools is still open.
 func New(cfg Config) (tool.Toolset, error) {
+	if cfg.ToolListCacheTTL < 0 {
+		return nil, fmt.Errorf("mcptoolset: ToolListCacheTTL must not be negative, got %v", cfg.ToolListCacheTTL)
+	}
+	if cfg.ConnectTimeout < 0 {
+		return nil, fmt.Errorf("mcptoolset: ConnectTimeout must not be negative, got %v", cfg.ConnectTimeout)
+	}
 	transport, err := buildTransport(cfg)
 	if err != nil {
 		return nil, err
@@ -121,9 +128,11 @@ func New(cfg Config) (tool.Toolset, error) {
 	}
 	var client sessionClient
 	if cfg.Auth != nil {
-		client = newCredentialSessions(mcpClient, transport, cfg.Auth)
+		client = newCredentialSessions(mcpClient, transport, cfg.Auth, cfg.ConnectTimeout)
 	} else {
-		client = newConnectionRefresher(mcpClient, transport)
+		refresher := newConnectionRefresher(mcpClient, transport)
+		refresher.connectTimeout = cfg.ConnectTimeout
+		client = refresher
 	}
 	return &set{
 		mcpClient:                   client,
@@ -133,6 +142,8 @@ func New(cfg Config) (tool.Toolset, error) {
 		requireConfirmation:         cfg.RequireConfirmation,
 		requireConfirmationProvider: cfg.RequireConfirmationProvider,
 		metadataProvider:            cfg.MetadataProvider,
+		propagateGroundingMetadata:  cfg.PropagateGroundingMetadata,
+		toolListCache:               newToolListCache(cfg.ToolListCacheTTL),
 	}, nil
 }
 
@@ -558,6 +569,38 @@ type Config struct {
 	// MetadataProvider, when set, is called before each tool call is sent to
 	// build the request's `_meta` entries.
 	MetadataProvider MetadataProvider
+
+	// ToolListCacheTTL, when positive, reuses the server's tools/list
+	// response for this long instead of listing on every call to Tools. An
+	// entry is kept per MCP session: one without Auth, and one per distinct
+	// credential with Auth, so a listing never serves another identity. At
+	// most 64 entries are kept, the least recently used evicted first. The
+	// toolset does not subscribe to notifications/tools/list_changed, so a
+	// tool the server adds or removes goes unnoticed until the entry expires.
+	// Tools are rebuilt from the cached listing on every call, so ToolFilter
+	// and ToolNamePrefix still apply. Zero lists on every call; a negative
+	// value makes New fail.
+	ToolListCacheTTL time.Duration
+
+	// ConnectTimeout, when positive, bounds the bring-up of each MCP session:
+	// connecting the transport and the MCP initialize handshake. A session
+	// not ready in time fails to be created, and the operation that needed it
+	// fails instead of waiting. When that operation is listing the tools for
+	// a model call, the toolset contributes no tools to that call, so the
+	// agent goes on without them, as adk-python does for a toolset that fails
+	// to load (agents/llm_agent.py). Unlike adk-python, which logs the lost
+	// toolset, nothing reports it. Other errors from listing the tools still
+	// fail the run. Zero sets no bound beyond the caller's context; a
+	// negative value makes New fail.
+	ConnectTimeout time.Duration
+
+	// PropagateGroundingMetadata, when true, makes each tool copy the
+	// grounding metadata a call result carries in _meta.adk_grounding_metadata
+	// (a genai.GroundingMetadata in its JSON form) into the session's temp
+	// state, and makes the agent attach it to its later model responses in
+	// the same invocation. Metadata that does not parse as
+	// genai.GroundingMetadata is ignored.
+	PropagateGroundingMetadata bool
 }
 
 // sessionClient is the MCP connection a set uses: one shared session, or one
@@ -565,6 +608,8 @@ type Config struct {
 type sessionClient interface {
 	MCPClient
 	io.Closer
+	// sessionKey names the session a call with ctx would use.
+	sessionKey(ctx context.Context) (string, error)
 }
 
 type set struct {
@@ -575,12 +620,15 @@ type set struct {
 	requireConfirmation         bool
 	requireConfirmationProvider tool.ConfirmationProvider
 	metadataProvider            MetadataProvider
+	propagateGroundingMetadata  bool
+	toolListCache               *toolListCache // nil when ToolListCacheTTL is zero
 }
 
 func (s *set) Close() error {
 	if s.stopElicitation != nil {
 		s.stopElicitation()
 	}
+	s.toolListCache.clear()
 	return s.mcpClient.Close()
 }
 
@@ -600,7 +648,10 @@ func (*set) IsLongRunning() bool {
 
 // Tools fetch MCP tools from the server, convert to adk tool.Tool and filter by name.
 func (s *set) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
-	mcpTools, err := s.mcpClient.ListTools(ctx)
+	mcpTools, err := s.listTools(ctx)
+	if errors.Is(err, errConnectTimeout) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -621,8 +672,30 @@ func (s *set) Tools(ctx agent.ReadonlyContext) ([]tool.Tool, error) {
 			t.funcDeclaration.Name = t.name
 		}
 
+		t.propagateGroundingMetadata = s.propagateGroundingMetadata
 		adkTools = append(adkTools, t)
 	}
 
 	return adkTools, nil
+}
+
+// listTools returns the server's tools, from the tool-list cache when it
+// holds an unexpired listing for the session ctx would use.
+func (s *set) listTools(ctx context.Context) ([]*mcp.Tool, error) {
+	if s.toolListCache == nil {
+		return s.mcpClient.ListTools(ctx)
+	}
+	key, err := s.mcpClient.sessionKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if tools, ok := s.toolListCache.get(key); ok {
+		return tools, nil
+	}
+	tools, err := s.mcpClient.ListTools(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.toolListCache.put(key, tools)
+	return tools, nil
 }
